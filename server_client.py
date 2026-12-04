@@ -254,6 +254,41 @@ class WarmingServerClient:
             return {'error': str(e)}
 
 
+def _clean_name(value) -> str:
+    if value is None:
+        return ''
+    text = str(value).strip()
+    return '' if text.lower() in ('nan', 'none') else text
+
+
+def _target_names(target_result: Dict, group=None) -> tuple:
+    """Return (first, last) for a server-picked target.
+
+    The server may not track names. Then fall back to the local account list
+    (targets are often our own accounts), and otherwise leave the name blank
+    so templates never address anyone with a placeholder like "User".
+    """
+    first = _clean_name(target_result.get('target_first_name')
+                        or target_result.get('first_name'))
+    last = _clean_name(target_result.get('target_last_name')
+                       or target_result.get('last_name'))
+    if first:
+        return first, last
+
+    if group is None:
+        group = getattr(var, 'group', None)
+    email = (target_result.get('target_email') or '').strip().lower()
+    if group is not None and email:
+        try:
+            for _, user in group.iterrows():
+                if str(user.get('EMAIL') or '').strip().lower() == email:
+                    return (_clean_name(user.get('FIRSTFROMNAME')),
+                            _clean_name(user.get('LASTFROMNAME')))
+        except Exception:
+            pass
+    return '', ''
+
+
 class CentralizedTargetProvider:
     """Provides targets using the centralized server instead of local database"""
 
@@ -274,10 +309,11 @@ class CentralizedTargetProvider:
 
             if 'target_email' in target_result:
                 # Convert to format expected by existing SMTP code
+                first_name, last_name = _target_names(target_result)
                 target_info = {
                     'EMAIL': target_result['target_email'],
-                    'FIRSTFROMNAME': 'User',  # Default values - server doesn't track these
-                    'LASTFROMNAME': 'Name'
+                    'FIRSTFROMNAME': first_name,
+                    'LASTFROMNAME': last_name
                 }
                 targets.append(target_info)
                 logger.info(

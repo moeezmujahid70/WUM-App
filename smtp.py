@@ -145,7 +145,7 @@ def _render_reply_prompt(incoming_email, first_name, last_name, to_name):
 def _call_openai(prompt_text, system_prompt=None):
     """Generate text via the user's own OpenAI key or, by default, the Gmonster server."""
     if not system_prompt:
-        system_prompt = 'You craft outreach emails. Return ONLY two parts: the first line is the email subject and the remaining lines are the body. Do not add labels or numbering.'
+        system_prompt = 'Follow the instructions below. Return ONLY two parts: the first line is the email subject and the remaining lines are the body. Do not add labels or numbering.'
     return ai_client.generate_text(prompt_text, system_prompt)
 
 
@@ -186,6 +186,15 @@ def _parse_openai_response(content, expect_subject=True):
     return subject_line, body_text
 
 
+def _spin_template(template, first_name, last_name, to_name):
+    text = utils.format_email(
+        template, first_name or '', last_name or '', to_name or '')
+    if not (to_name or '').strip():
+        # No recipient name: turn "Hi ," into "Hi," instead of a stray gap.
+        text = re.sub(r'[ \t]+,', ',', text)
+    return text
+
+
 def _wrap_body_with_template(body_text, first_name, last_name, to_name):
     template = _resolve_email_template()
     working_template = template.replace(
@@ -193,8 +202,8 @@ def _wrap_body_with_template(body_text, first_name, last_name, to_name):
     if AI_TEMPLATE_PLACEHOLDER not in working_template:
         working_template = '{}\n\n{}'.format(
             working_template, AI_TEMPLATE_PLACEHOLDER)
-    spun_body = utils.format_email(
-        working_template, first_name or '', last_name or '', to_name or '')
+    spun_body = _spin_template(
+        working_template, first_name, last_name, to_name)
     return spun_body.replace(AI_TEMPLATE_PLACEHOLDER, body_text.strip())
 
 
@@ -205,8 +214,8 @@ def _wrap_reply_body_with_template(body_text, first_name, last_name, to_name):
     if REPLY_TEMPLATE_PLACEHOLDER not in working_template:
         working_template = '{}\n\n{}'.format(
             working_template, REPLY_TEMPLATE_PLACEHOLDER)
-    spun_body = utils.format_email(
-        working_template, first_name or '', last_name or '', to_name or '')
+    spun_body = _spin_template(
+        working_template, first_name, last_name, to_name)
     return spun_body.replace(REPLY_TEMPLATE_PLACEHOLDER, body_text.strip())
 
 
@@ -222,7 +231,7 @@ def build_ai_email_payload(first_name, last_name, to_name):
 def build_ai_reply_body(incoming_email, first_name, last_name, to_name):
     prompt_text = _render_reply_prompt(
         incoming_email, first_name, last_name, to_name)
-    system_prompt = 'You craft thoughtful reply emails. Return ONLY the email body with no greeting, no signature, no emojis, and no subject line.'
+    system_prompt = 'Follow the instructions below. Return ONLY the email body with no greeting, no signature, no emojis, and no subject line.'
     openai_raw = _call_openai(prompt_text, system_prompt=system_prompt)
     _, gpt_body = _parse_openai_response(openai_raw, expect_subject=False)
     final_body = _wrap_reply_body_with_template(

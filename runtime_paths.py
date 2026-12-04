@@ -61,8 +61,36 @@ def initialize_runtime_data(data_dir: str | Path) -> None:
         (root / relative_dir).mkdir(parents=True, exist_ok=True)
 
 
+# Starter files that earlier builds seeded. An installed copy that still matches
+# one of these was never edited by the customer, so it is replaced by the
+# current default; anything else is left alone.
+RETIRED_WUM_DEFAULTS = {
+    "PROMPT1.txt": (
+        "Write a concise, professional outreach email to [TONAME]. Return only "
+        "the subject line first and the email body below it. Do not include "
+        "labels, a greeting, or a signature.\n",
+    ),
+    "PROMPT2.txt": (
+        "Reply professionally to the email below. Return only the reply body, "
+        "with no subject line, greeting, signature, or emojis.\n\n"
+        "THE INCOMING EMAIL SHOULD BE HERE\n",
+    ),
+}
+
+
+def _is_retired_default(path: Path, filename: str) -> bool:
+    retired = RETIRED_WUM_DEFAULTS.get(filename)
+    if not retired:
+        return False
+    try:
+        text = path.read_text(encoding="utf-8").replace("\r\n", "\n")
+    except (OSError, UnicodeDecodeError):
+        return False
+    return text in retired
+
+
 def initialize_wum_defaults(data_dir: str | Path, defaults_dir: str | Path) -> None:
-    """Seed safe WUM starter files while preserving every customer file."""
+    """Seed WUM starter files while preserving every customer-edited file."""
     source_dir = Path(defaults_dir) / "wum_config"
     target_dir = Path(data_dir) / "wum_config"
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -70,7 +98,9 @@ def initialize_wum_defaults(data_dir: str | Path, defaults_dir: str | Path) -> N
     for filename in WUM_DEFAULT_FILENAMES:
         source = source_dir / filename
         target = target_dir / filename
-        if source.is_file() and not target.exists():
+        if not source.is_file():
+            continue
+        if not target.exists() or _is_retired_default(target, filename):
             shutil.copy2(source, target)
 
 
