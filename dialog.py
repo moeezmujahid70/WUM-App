@@ -138,7 +138,6 @@ class Sign_up(su.Ui_Dialog):
         password = self.lineEdit_password.text()
         confirm_password = self.lineEdit_confirm_password.text()
         if check(email):
-            print(password, confirm_password)
             if (password != "" and password == confirm_password and len(password) >= 8):
                 Thread(target=make_sign_up_requests, daemon=True,
                        args=[email, password, "register"]).start()
@@ -212,7 +211,6 @@ def make_sign_up_requests(email, password, endpoint):
         else:
             machine_uuid = var.gmonster_desktop_id
             processor_id = var.gmonster_desktop_id
-        print(machine_uuid, processor_id)
 
         url = var.api + 'verify/' + endpoint
         myobj = {

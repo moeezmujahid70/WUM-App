@@ -530,7 +530,6 @@ def load_db(parent=None):
                 print(duplicate_message)
             else:
                 alert(text=duplicate_message, title='Alert', button='OK')
-        print(group.head(5))
         if parent == 'var':
             print('Database loaded')
         elif parent == 'dialog':

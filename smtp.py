@@ -39,6 +39,8 @@ global total_email_sent_count
 
 error_list = queue.Queue()
 total_email_sent_count = 0
+_count_lock = threading.Lock()
+current_phase = 0
 phase_email_list = list()
 session_track = {}
 logger = var.logging
@@ -245,7 +247,7 @@ def percent_boolean_gen(percent=50):
 
 def status_print(label_text=None, print_text=None, textbrowser=None):
     if label_text:
-        GUI.label_status.setText(label_text)
+        GUI.signal.status.emit(label_text)
     if print_text:
         print(print_text)
     if textbrowser:
@@ -270,23 +272,22 @@ def log_email_activity(action, sender, recipient, subject='', phase_label=None):
 
 
 def progress_print(phase, progress, status):
-    if hasattr(GUI, 'progress_bar'):
-        GUI.progress_bar.phase = phase
-        GUI.progress_bar.update_progress(progress)
-        GUI.progress_bar.label_status = status
-        GUI.progress_bar.update()
+    # Called from worker threads; the UI thread does the drawing.
+    GUI.signal.progress.emit(int(phase), float(progress), status)
 
 
-def _update_progress_from_label(label_text, current_count, total_count):
-    if not total_count:
-        return
-    match = re.match('Phase (\\d+)\\s+(\\w+)\\s*:', label_text or '')
-    if not match:
-        return
-    phase_number = int(match.group(1))
-    phase_status = match.group(2).capitalize()
-    progress_print(phase_number, current_count *
-                   100 / total_count, phase_status)
+def _sending_label():
+    return 'Phase {} sending'.format(current_phase)
+
+
+def _count_sent_email(total_count):
+    global total_email_sent_count
+    with _count_lock:
+        total_email_sent_count += 1
+        count = total_email_sent_count
+    status_print(label_text='{} : {}/{}'.format(_sending_label(), count, total_count))
+    if total_count:
+        progress_print(current_phase, count * 100 / total_count, 'Sending')
 
 
 def _sleep_with_cancel(total_seconds, step=0.5):
@@ -294,8 +295,12 @@ def _sleep_with_cancel(total_seconds, step=0.5):
     while time.monotonic() < end_time:
         if var.cancel:
             return True
-        time.sleep(min(step, end_time - time.monotonic()))
+        time.sleep(max(0, min(step, end_time - time.monotonic())))
     return var.cancel
+
+
+class SessionError(RuntimeError):
+    """Stops the sending session; the message is shown to the user."""
 
 
 class SMTP_(threading.Thread):
@@ -353,6 +358,8 @@ class SMTP_(threading.Thread):
             try:
                 return build_ai_email_payload(self.FIRSTFROMNAME, self.LASTFROMNAME, recipient_name)
             except Exception as exc:
+                if var.cancel:
+                    return '', ''  # callers stop before sending
                 self.logger.error(
                     'AI email generation failed (%s -> %s): %s', self.user, recipient_email, exc)
                 ai_notice.report_fallback(exc, GUI.signal.ai_warning.emit)
@@ -417,62 +424,6 @@ class SMTP_(threading.Thread):
             raise last_error
         return None
 
-    def run(self):
-        global total_email_sent_count
-        try:
-            var.thread_open += 1
-            for item in self.targets:
-                if var.cancel:
-                    break
-                if _sleep_with_cancel(random.randint(self.delay_start, self.delay_end)):
-                    break
-                if var.cancel:
-                    break
-                server = self.login()
-                if server is None or var.cancel:
-                    break
-                msg = MIMEMultipart('alternative')
-                subject_text, body_text = self._compose_subject_body(item)
-                msg['Subject'] = _normalize_subject(
-                    subject_text, allow_reply_prefix=False)
-                msg['From'] = formataddr((str(Header('{} {}'.format(
-                    self.FIRSTFROMNAME, self.LASTFROMNAME), 'utf-8')), self.user))
-                msg['To'] = item['EMAIL']
-                msg['Date'] = formatdate(localtime=True)
-                msg['Message-ID'] = make_msgid()
-                msg.attach(MIMEText(body_text, 'plain'))
-                server.sendmail(self.user, item['EMAIL'], msg.as_string())
-                log_email_activity('sent', self.user, item.get(
-                    'EMAIL', ''), msg.get('Subject', ''), GUI.label_status.text())
-                t_dict = {'subject': msg['Subject'], 'date': dateutil.parser.parse(
-                    msg['Date']).date().strftime('%d-%b-%Y'), 'EMAIL': self.user}
-
-                # session_track[item['EMAIL']]['send_info'].append(t_dict.copy())
-                target_email = item.get('EMAIL', '')
-                session_track.setdefault(target_email, {
-                    "avoid": [],
-                    "send_info": [],
-                    "reply_info": []
-                })
-                session_track[target_email]['send_info'].append(t_dict.copy())
-                total_email_sent_count += 1
-                text = '{}: {}/{}'.format(GUI.label_status.text().split(
-                    ':')[0], total_email_sent_count, self.total_email_to_be_sent)
-                status_print(label_text=text)
-                _update_progress_from_label(
-                    text, total_email_sent_count, self.total_email_to_be_sent)
-                server.quit()
-                server.close()
-        except Exception as e:
-            error_list.put(self.name)
-            print('error at SMTP - {} - {}'.format(self.name, e))
-            self.logger.error(
-                'Error at Sending - {} - {}'.format(self.name, e))
-            GUI.signal.s.emit(
-                'Error at Sending - {} - {}'.format(self.name, e), False)
-        finally:
-            var.thread_open -= 1
-
 
 class SMTP_Centralized(SMTP_):
     """Extended SMTP class that reports sent emails to centralized server"""
@@ -482,84 +433,86 @@ class SMTP_Centralized(SMTP_):
         self.use_centralized = use_centralized
 
     def run(self):
-        global total_email_sent_count
-        try:
-            var.thread_open += 1
-            for item in self.targets:
-                if var.cancel:
-                    break
+        for item in self.targets:
+            try:
                 if _sleep_with_cancel(random.randint(self.delay_start, self.delay_end)):
                     break
+                # Compose first: AI text can wait minutes for its turn, and an
+                # open SMTP connection would time out meanwhile.
+                subject_text, body_text = self._compose_subject_body(item)
                 if var.cancel:
                     break
                 server = self.login()
-                if server is None or var.cancel:
+                if server is None:
                     break
-                msg = MIMEMultipart('alternative')
-                subject_text, body_text = self._compose_subject_body(item)
-                msg['Subject'] = _normalize_subject(
-                    subject_text, allow_reply_prefix=False)
-                msg['From'] = formataddr((str(Header('{} {}'.format(
-                    self.FIRSTFROMNAME, self.LASTFROMNAME), 'utf-8')), self.user))
-                msg['To'] = item['EMAIL']
-                msg['Date'] = formatdate(localtime=True)
-                msg['Message-ID'] = make_msgid()
-                msg.attach(MIMEText(body_text, 'plain'))
-                server.sendmail(self.user, item['EMAIL'], msg.as_string())
-                log_email_activity('sent', self.user, item.get(
-                    'EMAIL', ''), msg.get('Subject', ''), GUI.label_status.text())
+                try:
+                    if var.cancel:
+                        break
+                    self._send(server, item, subject_text, body_text)
+                finally:
+                    try:
+                        server.quit()
+                    except Exception:
+                        server.close()
+            except Exception as e:
+                error_list.put(self.name)
+                print('error at SMTP_Centralized - {} - {}'.format(self.name, e))
+                self.logger.error(
+                    'Error at Sending - {} - {}'.format(self.name, e))
+                GUI.signal.s.emit(
+                    'Error at Sending - {} - {}'.format(self.name, e), False)
+                if isinstance(e, smtplib.SMTPAuthenticationError):
+                    break  # more attempts with a rejected password risk a lockout
 
-                # Report to centralized server if enabled
-                if self.use_centralized:
-                    message_id = msg.get('Message-ID', '')
-                    report_result = server_client.report_email_sent(
-                        sender_email=self.user,
-                        target_email=item['EMAIL'],
-                        subject=msg['Subject'],
-                        message_id=message_id
-                    )
-                    if isinstance(report_result, dict) and 'error' in report_result:
-                        self.logger.error(
-                            'Centralized report_sent failed (%s -> %s): %s',
-                            self.user, item.get(
-                                'EMAIL'), report_result.get('error')
-                        )
-                        GUI.signal.s.emit(
-                            'Report sent failed for {} -> {}: {}'.format(
-                                self.user, item.get(
-                                    'EMAIL'), report_result.get('error')
-                            ),
-                            False
-                        )
+    def _send(self, server, item, subject_text, body_text):
+        msg = MIMEMultipart('alternative')
+        msg['Subject'] = _normalize_subject(
+            subject_text, allow_reply_prefix=False)
+        msg['From'] = formataddr((str(Header('{} {}'.format(
+            self.FIRSTFROMNAME, self.LASTFROMNAME), 'utf-8')), self.user))
+        msg['To'] = item['EMAIL']
+        msg['Date'] = formatdate(localtime=True)
+        msg['Message-ID'] = make_msgid()
+        msg.attach(MIMEText(body_text, 'plain'))
+        server.sendmail(self.user, item['EMAIL'], msg.as_string())
+        log_email_activity('sent', self.user, item.get(
+            'EMAIL', ''), msg.get('Subject', ''), _sending_label())
 
-                # Keep original tracking for local compatibility
-                t_dict = {'subject': msg['Subject'], 'date': dateutil.parser.parse(
-                    msg['Date']).date().strftime('%d-%b-%Y'), 'EMAIL': self.user}
-                target_email = item.get('EMAIL', '')
-                session_track.setdefault(target_email, {
-                    "avoid": [],
-                    "send_info": [],
-                    "reply_info": []
-                })
-                session_track[target_email]['send_info'].append(t_dict.copy())
+        # Report to centralized server if enabled
+        if self.use_centralized:
+            message_id = msg.get('Message-ID', '')
+            report_result = server_client.report_email_sent(
+                sender_email=self.user,
+                target_email=item['EMAIL'],
+                subject=msg['Subject'],
+                message_id=message_id
+            )
+            if isinstance(report_result, dict) and 'error' in report_result:
+                self.logger.error(
+                    'Centralized report_sent failed (%s -> %s): %s',
+                    self.user, item.get(
+                        'EMAIL'), report_result.get('error')
+                )
+                GUI.signal.s.emit(
+                    'Report sent failed for {} -> {}: {}'.format(
+                        self.user, item.get(
+                            'EMAIL'), report_result.get('error')
+                    ),
+                    False
+                )
 
-                total_email_sent_count += 1
-                text = '{}: {}/{}'.format(GUI.label_status.text().split(
-                    ':')[0], total_email_sent_count, self.total_email_to_be_sent)
-                status_print(label_text=text)
-                _update_progress_from_label(
-                    text, total_email_sent_count, self.total_email_to_be_sent)
-                server.quit()
-                server.close()
-        except Exception as e:
-            error_list.put(self.name)
-            print('error at SMTP_Centralized - {} - {}'.format(self.name, e))
-            self.logger.error(
-                'Error at Sending - {} - {}'.format(self.name, e))
-            GUI.signal.s.emit(
-                'Error at Sending - {} - {}'.format(self.name, e), False)
-        finally:
-            var.thread_open -= 1
+        # Keep original tracking for local compatibility
+        t_dict = {'subject': msg['Subject'], 'date': dateutil.parser.parse(
+            msg['Date']).date().strftime('%d-%b-%Y'), 'EMAIL': self.user}
+        target_email = item.get('EMAIL', '')
+        session_track.setdefault(target_email, {
+            "avoid": [],
+            "send_info": [],
+            "reply_info": []
+        })
+        session_track[target_email]['send_info'].append(t_dict.copy())
+
+        _count_sent_email(self.total_email_to_be_sent)
 
 
 class Reply_SMTP(SMTP_):
@@ -568,9 +521,7 @@ class Reply_SMTP(SMTP_):
         super(Reply_SMTP, self).__init__(**kwargs)
 
     def run(self):
-        global total_email_sent_count
         try:
-            var.thread_open += 1
             for item in self.targets:
                 reciever_df = var.group.loc[var.group['EMAIL']
                                             == item['reciever']]
@@ -585,6 +536,23 @@ class Reply_SMTP(SMTP_):
                     break
                 if var.cancel:
                     break
+                # Compose before login, as in SMTP_.run.
+                reply_body = None
+                if var.email_mode == 'ai':
+                    try:
+                        reply_body = build_ai_reply_body(item.get(
+                            'body', ''), self.FIRSTFROMNAME, self.LASTFROMNAME, reciever['FIRSTFROMNAME'])
+                    except Exception as exc:
+                        if var.cancel:
+                            break
+                        self.logger.error(
+                            'AI reply generation failed (%s -> %s): %s', self.user, item.get('reciever'), exc)
+                        ai_notice.report_fallback(exc, GUI.signal.ai_warning.emit)
+                if not reply_body:
+                    reply_body = utils.format_email(
+                        var.compose_email_body, self.FIRSTFROMNAME, self.LASTFROMNAME, reciever['FIRSTFROMNAME'])
+                if var.cancel:
+                    break
                 server = self.login()
                 if server is None or var.cancel:
                     break
@@ -596,24 +564,12 @@ class Reply_SMTP(SMTP_):
                 if percent_boolean_gen(30):
                     msg['X-Priority'] = '2'
                 msg['Date'] = formatdate(localtime=True)
-                reply_body = None
-                if var.email_mode == 'ai':
-                    try:
-                        reply_body = build_ai_reply_body(item.get(
-                            'body', ''), self.FIRSTFROMNAME, self.LASTFROMNAME, reciever['FIRSTFROMNAME'])
-                    except Exception as exc:
-                        self.logger.error(
-                            'AI reply generation failed (%s -> %s): %s', self.user, item.get('reciever'), exc)
-                        ai_notice.report_fallback(exc, GUI.signal.ai_warning.emit)
-                if not reply_body:
-                    reply_body = utils.format_email(
-                        var.compose_email_body, self.FIRSTFROMNAME, self.LASTFROMNAME, reciever['FIRSTFROMNAME'])
                 msg.add_header('In-Reply-To', item['msg_id'])
                 msg.add_header('References', item['msg_id'])
                 msg.attach(MIMEText(reply_body, 'plain'))
                 server.sendmail(self.user, item['reciever'], msg.as_string())
                 log_email_activity('replied', self.user, item.get(
-                    'reciever', ''), msg.get('Subject', ''), GUI.label_status.text())
+                    'reciever', ''), msg.get('Subject', ''), 'Reply')
                 if server_client.is_centralized_mode():
                     report_result = server_client.report_email_replied(
                         recipient_email=self.user,
@@ -633,12 +589,6 @@ class Reply_SMTP(SMTP_):
                             self.user, item.get(
                                 'reciever', ''), item.get('msg_id', '')
                         )
-                total_email_sent_count += 1
-                text = '{}: {}/{}'.format(GUI.label_status.text().split(
-                    ':')[0], total_email_sent_count, self.total_email_to_be_sent)
-                status_print(label_text=text)
-                _update_progress_from_label(
-                    text, total_email_sent_count, self.total_email_to_be_sent)
                 server.quit()
                 server.close()
         except Exception as e:
@@ -648,43 +598,39 @@ class Reply_SMTP(SMTP_):
                 'Error at Replying - {} - {}'.format(self.name, e))
             GUI.signal.s.emit(
                 'Error at Replying - {} - {}'.format(self.name, e), False)
-        finally:
-            var.thread_open -= 1
-
-
-def reply(phase, total_email_to_be_replied):
-    count = 0
-    for key, item in session_track.items():
-        count += 1
-        user_df = var.group.loc[var.group['EMAIL'] == key]
-        if user_df.empty:
-            logger.warning(
-                'Reply session user %s missing from current group, skipping.', key)
-            continue
-        user = user_df.to_dict('records')[0]
-        proxy_user = user['PROXY_USER']
-        proxy_pass = user['PROXY_PASS']
-        username = user['EMAIL']
-        password = user['EMAIL_PASS']
-        name = user['EMAIL']
-        FIRSTFROMNAME = user['FIRSTFROMNAME']
-        LASTFROMNAME = user['LASTFROMNAME']
-        proxy_host, proxy_port = var.parse_proxy_port(user.get('PROXY:PORT'))
-        if var.cancel:
-            break
-        while var.thread_open >= var.limit_of_thread:
-            if _sleep_with_cancel(1):
-                break
-        if var.cancel:
-            break
-        Reply_SMTP(threadID=count, name=name, proxy_host=proxy_host, proxy_port=proxy_port, proxy_user=proxy_user, proxy_pass=proxy_pass, user=username, password=password, FIRSTFROMNAME=FIRSTFROMNAME,
-                   LASTFROMNAME=LASTFROMNAME, targets=item['reply_info'], delay_start=phase['delay_start'], delay_end=phase['delay_end'], total_email_to_be_sent=total_email_to_be_replied).start()
-    while var.thread_open != 0:
-        time.sleep(1)
-    return True
 
 
 def main():
+    """Run a sending session and always clean up and unlock Start afterwards."""
+    try:
+        _run_session()
+        text = "Session ended"
+    except SessionError as e:
+        logger.error('Session stopped: %s', e)
+        text = str(e)
+        status_print(textbrowser=[text, False])
+    except Exception as e:
+        logger.error('Session stopped by an error: {}'.format(traceback.format_exc()))
+        text = "Session stopped by an error: {}".format(e)
+        status_print(textbrowser=[text, False])
+    finally:
+        # Async replies may still be waiting; the run is over for them too.
+        var.cancel = True
+        try:
+            async_reply.stop_async_replies()
+            # Stop centralized heartbeat and deregister active client accounts
+            result = server_client.stop_heartbeat(deregister=True)
+            if isinstance(result, dict) and 'error' in result:
+                err_text = "⚠ Failed to deregister centralized accounts: {}".format(
+                    result['error'])
+                status_print(print_text=err_text, textbrowser=[err_text, False])
+        except Exception:
+            logger.error('Session cleanup failed: {}'.format(traceback.format_exc()))
+        GUI.signal.session_ended.emit()
+    status_print(label_text=text, print_text=text, textbrowser=[text, True])
+
+
+def _run_session():
     while not var.cancel:
         var.load_db()
 
@@ -706,9 +652,9 @@ def main():
                 hb_text = "⚠ Centralized heartbeat failed to start"
                 status_print(print_text=hb_text, textbrowser=[hb_text, False])
         else:
-            text = "⚠ Centralized server unavailable - using local mode"
-            status_print(label_text=text, print_text=text,
-                         textbrowser=[text, False])
+            raise SessionError(
+                'Could not connect to the warming server, so nothing was sent. '
+                'Check the connection and press Start again.')
 
         # Start asynchronous reply monitoring
         text = "Starting asynchronous reply system..."
@@ -749,6 +695,7 @@ def main():
 
         if getattr(var, 'cache_choice_made', False):
             var.has_cache = bool(getattr(var, 'resume_cached_run', False))
+            var.resume_cached_run = False  # later cycles run every phase
         else:
             var.load_cache()
         # print(var.has_cache)
@@ -781,7 +728,6 @@ def main():
                     continue
 
                 total_email_sent_count = 0
-                var.thread_open = 0
 
                 item["number_of_emails"] = item["number_of_emails"].replace(
                     " ", "")
@@ -904,24 +850,9 @@ def main():
             )
             break
 
-    # Stop async reply monitoring
-    async_reply.stop_async_replies()
-
-    # Stop centralized heartbeat and deregister active client accounts
-    deregister_result = server_client.stop_heartbeat(deregister=True)
-    if isinstance(deregister_result, dict) and 'error' in deregister_result:
-        err_text = "⚠ Failed to deregister centralized accounts: {}".format(
-            deregister_result['error'])
-        status_print(print_text=err_text, textbrowser=[err_text, False])
-
-    GUI.startButton.setEnabled(True)
-    GUI.cancelButton.setEnabled(False)
-
-    text = "Session ended"
-    status_print(label_text=text, print_text=text, textbrowser=[text, True])
-
 
 def sending(phase, group, total_email_to_be_sent, number_of_emails, phase_number):
+    global current_phase
     # Validate and normalize phase_number to a positive integer
     try:
         phase_number = int(phase_number)
@@ -931,7 +862,11 @@ def sending(phase, group, total_email_to_be_sent, number_of_emails, phase_number
     if phase_number <= 0:
         raise ValueError(
             f"Invalid phase_number value: {phase_number}. Expected a positive integer.")
+    current_phase = phase_number
+    threads = []
     for index, user in group.iterrows():
+        if var.cancel:
+            break
         # Try centralized target selection first
         if server_client.is_centralized_mode():
             receiver_list = server_client.get_centralized_targets(
@@ -979,12 +914,19 @@ def sending(phase, group, total_email_to_be_sent, number_of_emails, phase_number
         proxy_host, proxy_port = var.parse_proxy_port(user.get('PROXY:PORT'))
         if var.cancel:
             break
-        while var.thread_open >= var.limit_of_thread:
+        while sum(t.is_alive() for t in threads) >= var.limit_of_thread:
             time.sleep(1)
-        SMTP_Centralized(threadID=index, name=name, proxy_host=proxy_host, proxy_port=proxy_port, proxy_user=proxy_user, proxy_pass=proxy_pass, user=username, password=password, FIRSTFROMNAME=FIRSTFROMNAME, LASTFROMNAME=LASTFROMNAME,
-                         targets=receiver_list, delay_start=phase['delay_start'], delay_end=phase['delay_end'], total_email_to_be_sent=total_email_to_be_sent, use_centralized=server_client.is_centralized_mode()).start()
-    while var.thread_open != 0:
-        time.sleep(1)
+        thread = SMTP_Centralized(threadID=index, name=name, proxy_host=proxy_host, proxy_port=proxy_port, proxy_user=proxy_user, proxy_pass=proxy_pass, user=username, password=password, FIRSTFROMNAME=FIRSTFROMNAME, LASTFROMNAME=LASTFROMNAME,
+                         targets=receiver_list, delay_start=phase['delay_start'], delay_end=phase['delay_end'], total_email_to_be_sent=total_email_to_be_sent, use_centralized=server_client.is_centralized_mode())
+        thread.start()
+        threads.append(thread)
+    for thread in threads:
+        thread.join()
+    if not threads and not var.cancel:
+        # Do not mark the phase finished; Start resumes with this phase.
+        raise SessionError(
+            'Phase {} stopped: the warming server gave no targets for any account. '
+            'Press Start to try again.'.format(phase_number))
     return True
 
 
@@ -1036,7 +978,7 @@ def wait_(phase, next_phase_in):
             break
         difference = next_phase_in - datetime.now()
         differenceInHours = difference.total_seconds() / 3600
-        GUI.label_status.setText('Phase {} in {} hours'.format(
+        status_print(label_text='Phase {} in {} hours'.format(
             phase, round(differenceInHours, 2)))
         progress_print(phase, 0, 'In {} hours'.format(
             round(differenceInHours, 2)))

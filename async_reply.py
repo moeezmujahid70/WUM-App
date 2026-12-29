@@ -24,6 +24,7 @@ class AsyncReplyManager:
 
     def __init__(self):
         self.running = False
+        self.stop_event = threading.Event()  # replaced for every run
         self.monitor_thread = None
         self.reply_threads = {}  # email -> thread
         self.last_check = {}     # email -> datetime
@@ -45,11 +46,13 @@ class AsyncReplyManager:
             return
 
         self.running = True
+        self.stop_event = threading.Event()
         self.group = group.copy()
 
         # Start main monitoring thread
         self.monitor_thread = threading.Thread(
             target=self._monitor_loop,
+            args=(self.stop_event,),
             daemon=True,
             name="AsyncReplyMonitor"
         )
@@ -58,6 +61,7 @@ class AsyncReplyManager:
         # Start reply processing thread
         self.reply_processor = threading.Thread(
             target=self._process_reply_queue,
+            args=(self.stop_event,),
             daemon=True,
             name="ReplyProcessor"
         )
@@ -68,18 +72,19 @@ class AsyncReplyManager:
     def stop_monitoring(self):
         """Stop continuous inbox monitoring"""
         self.running = False
+        self.stop_event.set()
         if self.monitor_thread and self.monitor_thread.is_alive():
             self.monitor_thread.join(timeout=5)
         print("✓ Stopped asynchronous reply monitoring")
 
-    def _monitor_loop(self):
+    def _monitor_loop(self, stop):
         """Main monitoring loop - checks inboxes continuously"""
-        while self.running and not var.cancel:
+        while not stop.is_set() and not var.cancel:
             try:
                 current_time = datetime.now()
 
                 for index, user in self.group.iterrows():
-                    if var.cancel:
+                    if stop.is_set() or var.cancel:
                         break
 
                     email = user['EMAIL']
@@ -91,9 +96,9 @@ class AsyncReplyManager:
                         # Add some randomization to avoid pattern detection
                         delay = random.randint(
                             self.monitor_delay_min_seconds, self.monitor_delay_max_seconds)
-                        time.sleep(delay)
+                        stop.wait(delay)
 
-                        if var.cancel:
+                        if stop.is_set() or var.cancel:
                             break
 
                         self._check_inbox_async(user)
@@ -101,11 +106,11 @@ class AsyncReplyManager:
 
                 # Sleep before next round of checks
                 # Check every minute for accounts that need checking
-                time.sleep(60)
+                stop.wait(60)
 
             except Exception as e:
                 print(f"Error in async reply monitor: {e}")
-                time.sleep(30)  # Wait before retrying
+                stop.wait(30)  # Wait before retrying
 
     def _check_inbox_async(self, user):
         """Check inbox for a specific user (non-blocking)"""
@@ -294,11 +299,11 @@ class AsyncReplyManager:
                 except Exception:
                     pass
 
-    def _process_reply_queue(self):
+    def _process_reply_queue(self, stop):
         """Process queued replies when their time comes"""
         pending_replies = []
 
-        while self.running and not var.cancel:
+        while not stop.is_set() and not var.cancel:
             try:
                 # Check for new replies
                 try:
@@ -316,15 +321,15 @@ class AsyncReplyManager:
                     r for r in pending_replies if r['reply_time'] > current_time]
 
                 for reply_task in ready_replies:
-                    if var.cancel:
+                    if stop.is_set() or var.cancel:
                         break
                     self._send_reply(reply_task)
 
-                time.sleep(30)  # Check every 30 seconds
+                stop.wait(30)  # Check every 30 seconds
 
             except Exception as e:
                 print(f"Error in reply processor: {e}")
-                time.sleep(30)
+                stop.wait(30)
 
     def _send_reply(self, reply_task):
         """Send a single reply"""

@@ -21,6 +21,7 @@ import json
 from compat_ui import alert, password, confirm
 from runtime_paths import open_sheets_folder as open_runtime_sheets_folder
 import datetime
+import ai_client
 import ai_notice
 global app
 global GUI
@@ -65,6 +66,9 @@ class MyGui(Ui_MainWindow, QtWidgets.QWidget):
 class Report(QObject):
     s = pyqtSignal(str, int)
     ai_warning = pyqtSignal(str)
+    status = pyqtSignal(str)
+    progress = pyqtSignal(int, float, str)
+    session_ended = pyqtSignal()
 
 
 class Main:
@@ -79,6 +83,9 @@ class Main:
         GUI.signal = Report()
         GUI.signal.s.connect(self.update_report)
         GUI.signal.ai_warning.connect(self.show_ai_warning)
+        GUI.signal.status.connect(GUI.label_status.setText)
+        GUI.signal.progress.connect(self.show_progress)
+        GUI.signal.session_ended.connect(self.session_ended)
         GUI.model = StatusModel()
         GUI.statusView.setModel(GUI.model)
         for index in range(1, 8):
@@ -210,9 +217,19 @@ class Main:
         box.setAttribute(Qt.WA_DeleteOnClose)
         box.show()
 
+    def show_progress(self, phase, progress, status):
+        GUI.progress_bar.phase = phase
+        GUI.progress_bar.label_status = status
+        GUI.progress_bar.update_progress(progress)
+
+    def session_ended(self):
+        GUI.startButton.setEnabled(True)
+        GUI.cancelButton.setEnabled(False)
+
     def start(self):
         var.cancel = False
         ai_notice.reset()
+        ai_client.reset()
         var.cache_choice_made = False
         var.resume_cached_run = False
         var.load_cache()
@@ -236,11 +253,11 @@ class Main:
         GUI.cancelButton.setEnabled(True)
 
     def cancel(self):
+        # smtp.main cleans up and re-enables Start once every sender stopped;
+        # starting earlier would revive the old run next to the new one.
         var.cancel = True
-        Thread(target=_safe_quit_cleanup, daemon=True,
-               kwargs={'source': 'cancel'}).start()
-        GUI.startButton.setEnabled(True)
         GUI.cancelButton.setEnabled(False)
+        GUI.label_status.setText('Stopping...')
 
     def handle_stack_change(self, index):
         GUI.widget_compose_mode.setVisible(index == 1)

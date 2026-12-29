@@ -384,6 +384,8 @@ def initialize_warming_client():
             result = warming_client.register_accounts(accounts)
             if 'error' in result:
                 print(f"Failed to register accounts: {result['error']}")
+                warming_client = None
+                target_provider = None
                 return False
             else:
                 registered_accounts_cache = [

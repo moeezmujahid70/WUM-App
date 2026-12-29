@@ -1,5 +1,6 @@
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import requests
 
@@ -48,7 +49,18 @@ def settings(**overrides):
     return SimpleNamespace(**values)
 
 
-class ServerAITest(unittest.TestCase):
+class NoWaitTestCase(unittest.TestCase):
+
+    def setUp(self):
+        ai_client.reset()
+        for name, value in (("MIN_REQUEST_INTERVAL", 0), ("RETRY_DELAYS", ())):
+            patcher = mock.patch.object(ai_client, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.addCleanup(ai_client.reset)
+
+
+class ServerAITest(NoWaitTestCase):
 
     def test_without_own_key_the_server_generates_the_text(self):
         session = FakeSession(FakeResponse(200, {"status": "ok", "answer": "Hello there"}))
@@ -99,7 +111,7 @@ class ServerAITest(unittest.TestCase):
             ai_client.generate_text("p", config=settings(), session=session)
 
 
-class ServerOnlyTest(unittest.TestCase):
+class ServerOnlyTest(NoWaitTestCase):
 
     def test_configured_openai_key_is_ignored_and_server_is_used(self):
         session = FakeSession(FakeResponse(200, {"status": "ok", "answer": "From server"}))
